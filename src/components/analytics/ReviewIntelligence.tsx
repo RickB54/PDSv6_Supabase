@@ -267,8 +267,8 @@ export default function ReviewIntelligence({ customers, bookings }: ReviewIntell
     const custName = (c.name || '').toLowerCase().trim();
     return bookings.some(b => {
       const bName = (b.customer || '').toLowerCase().trim();
-      const bEmail = (b.customerEmail || b.email || '').toLowerCase().trim();
-      const bPhone = (b.customerPhone || b.phone || '').replace(/\D/g, '');
+      const bEmail = (b.customerEmail || (b as any).email || '').toLowerCase().trim();
+      const bPhone = (b.customerPhone || (b as any).phone || '').replace(/\D/g, '');
       const isMatch = (b.customerId && c.id && b.customerId === c.id) ||
                       (bName && custName && (bName === custName || bName.includes(custName) || custName.includes(bName))) ||
                       (bEmail && custEmail && bEmail === custEmail) ||
@@ -288,8 +288,8 @@ export default function ReviewIntelligence({ customers, bookings }: ReviewIntell
     const custName = (c.name || '').toLowerCase().trim();
     const custBookings = bookings.filter(b => {
       const bName = (b.customer || '').toLowerCase().trim();
-      const bEmail = (b.customerEmail || b.email || '').toLowerCase().trim();
-      const bPhone = (b.customerPhone || b.phone || '').replace(/\D/g, '');
+      const bEmail = (b.customerEmail || (b as any).email || '').toLowerCase().trim();
+      const bPhone = (b.customerPhone || (b as any).phone || '').replace(/\D/g, '');
       return (b.customerId && c.id && b.customerId === c.id) ||
              (bName && custName && (bName === custName || bName.includes(custName) || custName.includes(bName))) ||
              (bEmail && custEmail && bEmail === custEmail) ||
@@ -310,8 +310,8 @@ export default function ReviewIntelligence({ customers, bookings }: ReviewIntell
     const custName = (c.name || '').toLowerCase().trim();
     const custBookings = bookings.filter(b => {
       const bName = (b.customer || '').toLowerCase().trim();
-      const bEmail = (b.customerEmail || b.email || '').toLowerCase().trim();
-      const bPhone = (b.customerPhone || b.phone || '').replace(/\D/g, '');
+      const bEmail = (b.customerEmail || (b as any).email || '').toLowerCase().trim();
+      const bPhone = (b.customerPhone || (b as any).phone || '').replace(/\D/g, '');
       return (b.customerId && c.id && b.customerId === c.id) ||
              (bName && custName && (bName === custName || bName.includes(custName) || custName.includes(bName))) ||
              (bEmail && custEmail && bEmail === custEmail) ||
@@ -548,8 +548,8 @@ export default function ReviewIntelligence({ customers, bookings }: ReviewIntell
 
                 const customerBookings = bookings.filter(b => {
                     const bName = (b.customer || '').toLowerCase().trim();
-                    const bEmail = (b.customerEmail || b.email || '').toLowerCase().trim();
-                    const bPhone = (b.customerPhone || b.phone || '').replace(/\D/g, '');
+                    const bEmail = (b.customerEmail || (b as any).email || '').toLowerCase().trim();
+                    const bPhone = (b.customerPhone || (b as any).phone || '').replace(/\D/g, '');
                     return (b.customerId && customer.id && b.customerId === customer.id) ||
                            (bName && custName && (bName === custName || bName.includes(custName) || custName.includes(bName))) ||
                            (bEmail && custEmail && bEmail === custEmail) ||
@@ -570,8 +570,8 @@ export default function ReviewIntelligence({ customers, bookings }: ReviewIntell
                         const rev = bookingReviews[b.id];
                         if (!rev || !rev.googleReview) return false;
                         const bName = (b.customer || '').toLowerCase().trim();
-                        const bEmail = (b.customerEmail || b.email || '').toLowerCase().trim();
-                        const bPhone = (b.customerPhone || b.phone || '').replace(/\D/g, '');
+                        const bEmail = (b.customerEmail || (b as any).email || '').toLowerCase().trim();
+                        const bPhone = (b.customerPhone || (b as any).phone || '').replace(/\D/g, '');
                         return (b.customerId && customer.id && b.customerId === customer.id) ||
                                (bName && custName && (bName === custName || bName.includes(custName) || custName.includes(bName))) ||
                                (bEmail && custEmail && bEmail === custEmail) ||
