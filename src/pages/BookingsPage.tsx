@@ -351,10 +351,20 @@ export default function BookingsPage({ onModalClose }: { onModalClose?: () => vo
     ).filter(name => name && (name !== 'INTERNAL: System Blocks' || sourceFilter === 'Hybrid Availability System' || sourceFilter === 'INTERNAL: System Blocks')).map(customerName => {
       if (!customerName) return null;
       
-      const customerData = customers.find(c => {
-        const normalizedName = (c.full_name || c.name || '').trim().toLowerCase();
-        return normalizedName === customerName.trim().toLowerCase();
+      const linkedBooking = items.find(b => {
+        const isCustMatch = b.customer?.trim().toLowerCase() === customerName.trim().toLowerCase();
+        return isCustMatch && b.customerId;
       });
+
+      const customerData = (linkedBooking?.customerId ? customers.find(c => c.id === linkedBooking.customerId) : null) ||
+        customers.find(c => {
+          const normalizedName = (c.full_name || c.name || '').trim().toLowerCase();
+          return normalizedName === customerName.trim().toLowerCase() && c.type !== 'prospect';
+        }) ||
+        customers.find(c => {
+          const normalizedName = (c.full_name || c.name || '').trim().toLowerCase();
+          return normalizedName === customerName.trim().toLowerCase();
+        });
       
       // We'll filter events individually below, so we don't need to return null here
       // based on the customer profile's archive status. This ensures customers with 
@@ -493,10 +503,10 @@ export default function BookingsPage({ onModalClose }: { onModalClose?: () => vo
         phone: customerData?.phone || '-',
         email: customerData?.email || '-',
         notes: customerData?.notes || '-',
-        type: customerData?.type || 'customer',
+        type: (customerEvents.some((e: any) => e.type === 'booking' && (e.status === 'done' || e.status === 'completed' || e.status === 'confirmed')) || customerData?.type === 'customer') ? 'customer' : (customerData?.type || 'customer'),
         events: sortedEvents,
         isSystem: customerName === 'INTERNAL: System Blocks',
-        id: customerData?.id
+        id: customerData?.id || linkedBooking?.customerId
       };
     });
 

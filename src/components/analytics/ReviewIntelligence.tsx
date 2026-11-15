@@ -187,12 +187,13 @@ export default function ReviewIntelligence({ customers, bookings }: ReviewIntell
           } catch (err) { console.error(err); }
       }
 
+      window.dispatchEvent(new CustomEvent('refresh-analytics'));
       setIsReviewModalOpen(false);
       toast.success("Operational review saved.");
   };
 
   
-  const clearReview = async (booking: any) => {
+  const clearReview = async (booking: any, customer?: Customer) => {
       if (!confirm("Clear this operational review? This will reset the sentiment and Google Star rating.")) return;
       
       const updated = { ...bookingReviews };
@@ -212,7 +213,9 @@ export default function ReviewIntelligence({ customers, bookings }: ReviewIntell
       
       const customerToUpdate = customers.find(c => 
           (booking.customerId && c.id === booking.customerId) ||
-          (c.name && booking.customer && c.name.trim().toLowerCase() === booking.customer.trim().toLowerCase())
+          (customer?.id && c.id === customer.id) ||
+          (c.name && booking.customer && c.name.trim().toLowerCase() === booking.customer.trim().toLowerCase()) ||
+          (c.name && customer?.name && c.name.trim().toLowerCase() === customer.name.trim().toLowerCase())
       );
       if (customerToUpdate) {
           try {
@@ -227,12 +230,18 @@ export default function ReviewIntelligence({ customers, bookings }: ReviewIntell
           } catch (err) { console.error(err); }
       }
       
+      window.dispatchEvent(new CustomEvent('refresh-analytics'));
       toast.success("Review cleared.");
   };
 
-  const openReview = (booking: any) => {
-      setSelectedBookingForReview(booking);
-      const existing = bookingReviews[booking.id] || {
+  const openReview = (booking: any, customer?: Customer) => {
+      const enrichedBooking = {
+          ...booking,
+          customer: booking.customer || customer?.name || '',
+          customerId: booking.customerId || customer?.id
+      };
+      setSelectedBookingForReview(enrichedBooking);
+      const existing = (booking?.id ? bookingReviews[booking.id] : null) || {
           performance: "",
           mistakes: "",
           sentiment: "no_response",
@@ -240,17 +249,32 @@ export default function ReviewIntelligence({ customers, bookings }: ReviewIntell
           googleStars: 5,
           googleReviewText: ""
       };
-      setReviewForm(existing);
+      setReviewForm({
+          performance: existing.performance || "",
+          mistakes: existing.mistakes || "",
+          sentiment: (existing.sentiment && existing.sentiment !== 'pending') ? existing.sentiment : "no_response",
+          googleReview: !!existing.googleReview,
+          googleStars: Number(existing.googleStars) > 0 ? Number(existing.googleStars) : (existing.googleReview ? 5 : 5),
+          googleReviewText: existing.googleReviewText || ""
+      });
       setIsReviewModalOpen(true);
   };
 
   // Customers who have had at least one completed booking
   const customersWithCompletedJobs = customers.filter(c => {
-    return bookings.some(b => 
-      ((b.customerId && b.customerId === c.id) || 
-       (b.customer && c.name && b.customer.trim().toLowerCase() === c.name.trim().toLowerCase())) && 
-      (b.status === 'done' || b.status === 'completed')
-    );
+    const custEmail = (c.email || '').toLowerCase().trim();
+    const custPhone = (c.phone || '').replace(/\D/g, '');
+    const custName = (c.name || '').toLowerCase().trim();
+    return bookings.some(b => {
+      const bName = (b.customer || '').toLowerCase().trim();
+      const bEmail = (b.customerEmail || b.email || '').toLowerCase().trim();
+      const bPhone = (b.customerPhone || b.phone || '').replace(/\D/g, '');
+      const isMatch = (b.customerId && c.id && b.customerId === c.id) ||
+                      (bName && custName && (bName === custName || bName.includes(custName) || custName.includes(bName))) ||
+                      (bEmail && custEmail && bEmail === custEmail) ||
+                      (bPhone && custPhone && bPhone === custPhone);
+      return isMatch && (b.status === 'done' || b.status === 'completed');
+    });
   });
 
   // A customer is ONLY considered truly reviewed if they have a real Google review
@@ -259,10 +283,18 @@ export default function ReviewIntelligence({ customers, bookings }: ReviewIntell
   // always ALSO require a booking-level record to confirm, to prevent stale customer flags
   // (e.g. Ann Burns) from causing false positives.
   const isCustomerReallyReviewed = (c: Customer) => {
-    const custBookings = bookings.filter(b =>
-      (b.customerId && b.customerId === c.id) ||
-      (b.customer && c.name && b.customer.trim().toLowerCase() === c.name.trim().toLowerCase())
-    );
+    const custEmail = (c.email || '').toLowerCase().trim();
+    const custPhone = (c.phone || '').replace(/\D/g, '');
+    const custName = (c.name || '').toLowerCase().trim();
+    const custBookings = bookings.filter(b => {
+      const bName = (b.customer || '').toLowerCase().trim();
+      const bEmail = (b.customerEmail || b.email || '').toLowerCase().trim();
+      const bPhone = (b.customerPhone || b.phone || '').replace(/\D/g, '');
+      return (b.customerId && c.id && b.customerId === c.id) ||
+             (bName && custName && (bName === custName || bName.includes(custName) || custName.includes(bName))) ||
+             (bEmail && custEmail && bEmail === custEmail) ||
+             (bPhone && custPhone && bPhone === custPhone);
+    });
     // ONLY count as reviewed if a booking review record has googleReview strictly === true
     return custBookings.some(b => {
       const rev = bookingReviews[b.id];
@@ -273,10 +305,18 @@ export default function ReviewIntelligence({ customers, bookings }: ReviewIntell
   // Has a meaningful staff note — requires actual written text, NOT just the default sentinel sentiment value.
   // A record saved with only the default {sentiment:"satisfied", performance:"", mistakes:""} is NOT a staff note.
   const hasActualStaffNote = (c: Customer) => {
-    const custBookings = bookings.filter(b =>
-      (b.customerId && b.customerId === c.id) ||
-      (b.customer && c.name && b.customer.trim().toLowerCase() === c.name.trim().toLowerCase())
-    );
+    const custEmail = (c.email || '').toLowerCase().trim();
+    const custPhone = (c.phone || '').replace(/\D/g, '');
+    const custName = (c.name || '').toLowerCase().trim();
+    const custBookings = bookings.filter(b => {
+      const bName = (b.customer || '').toLowerCase().trim();
+      const bEmail = (b.customerEmail || b.email || '').toLowerCase().trim();
+      const bPhone = (b.customerPhone || b.phone || '').replace(/\D/g, '');
+      return (b.customerId && c.id && b.customerId === c.id) ||
+             (bName && custName && (bName === custName || bName.includes(custName) || custName.includes(bName))) ||
+             (bEmail && custEmail && bEmail === custEmail) ||
+             (bPhone && custPhone && bPhone === custPhone);
+    });
     return custBookings.some(b => {
       const rev = bookingReviews[b.id];
       // Only count if there is actual written content — NOT the default empty save
@@ -384,10 +424,16 @@ export default function ReviewIntelligence({ customers, bookings }: ReviewIntell
                 </div>
             ) : (
                 filteredUnreviewed.map(customer => {
-                const customerBookings = bookings.filter(b => b.customerId === customer.id).sort((x, y) => new Date(y.date).getTime() - new Date(x.date).getTime());
+                const customerBookings = bookings.filter(b => 
+                    (b.customerId && b.customerId === customer.id) ||
+                    (b.customer && customer.name && b.customer.trim().toLowerCase() === customer.name.trim().toLowerCase())
+                ).sort((x, y) => new Date(y.date).getTime() - new Date(x.date).getTime());
                 const lastJobDate = customerBookings.length > 0 ? new Date(customerBookings[0].date).toLocaleDateString() : 'Unknown';
-                const lastJobTitle = customerBookings.length > 0 ? customerBookings[0].title : 'Service';
-                const lastBooking = customerBookings.find(b => b.status === 'done' || b.status === 'completed');
+                const lastJobTitle = customerBookings.length > 0 ? (customerBookings[0].title || 'Service') : 'Service';
+                const lastBooking = customerBookings.find(b => {
+                    const s = (b.status || '').toLowerCase();
+                    return s === 'done' || s === 'completed';
+                }) || customerBookings[0];
                 // Show staff note indicator in Action Required if they have actual written notes (not default sentinel)
                 const staffNoteForCustomer = lastBooking ? bookingReviews[lastBooking.id] : null;
                 const hasWrittenNote = staffNoteForCustomer && !staffNoteForCustomer.googleReview && (
@@ -448,7 +494,7 @@ export default function ReviewIntelligence({ customers, bookings }: ReviewIntell
                                 size="sm"
                                 variant="outline"
                                 className="h-8 bg-violet-500/10 text-violet-400 border-violet-500/30 hover:bg-violet-500/20 text-xs px-3"
-                                onClick={() => openReview(lastBooking)}
+                                onClick={() => openReview(lastBooking, customer)}
                             >
                                 Log Feedback
                             </Button>
@@ -496,11 +542,62 @@ export default function ReviewIntelligence({ customers, bookings }: ReviewIntell
                 </div>
             ) : (
                 filteredReviewed.map(customer => {
-                const customerBookings = bookings.filter(b => b.customerId === customer.id && (b.status === 'done' || b.status === 'completed')).sort((x, y) => new Date(y.date).getTime() - new Date(x.date).getTime());
-                const lastBooking = customerBookings[0];
+                const custEmail = (customer.email || '').toLowerCase().trim();
+                const custPhone = (customer.phone || '').replace(/\D/g, '');
+                const custName = (customer.name || '').toLowerCase().trim();
+
+                const customerBookings = bookings.filter(b => {
+                    const bName = (b.customer || '').toLowerCase().trim();
+                    const bEmail = (b.customerEmail || b.email || '').toLowerCase().trim();
+                    const bPhone = (b.customerPhone || b.phone || '').replace(/\D/g, '');
+                    return (b.customerId && customer.id && b.customerId === customer.id) ||
+                           (bName && custName && (bName === custName || bName.includes(custName) || custName.includes(bName))) ||
+                           (bEmail && custEmail && bEmail === custEmail) ||
+                           (bPhone && custPhone && bPhone === custPhone);
+                }).sort((x, y) => new Date(y.date).getTime() - new Date(x.date).getTime());
+
+                const completedBookings = customerBookings.filter(b => {
+                    const s = (b.status || '').toLowerCase();
+                    return s === 'done' || s === 'completed';
+                });
+
+                // Match the booking with the actual Google review, fallback to latest completed, fallback to latest booking
+                let reviewedBooking = customerBookings.find(b => bookingReviews[b.id]?.googleReview) || completedBookings[0] || customerBookings[0];
+                
+                // If not found in customer's direct bookings, check if any booking in store has a review matching this customer
+                if (!reviewedBooking) {
+                    reviewedBooking = bookings.find(b => {
+                        const rev = bookingReviews[b.id];
+                        if (!rev || !rev.googleReview) return false;
+                        const bName = (b.customer || '').toLowerCase().trim();
+                        const bEmail = (b.customerEmail || b.email || '').toLowerCase().trim();
+                        const bPhone = (b.customerPhone || b.phone || '').replace(/\D/g, '');
+                        return (b.customerId && customer.id && b.customerId === customer.id) ||
+                               (bName && custName && (bName === custName || bName.includes(custName) || custName.includes(bName))) ||
+                               (bEmail && custEmail && bEmail === custEmail) ||
+                               (bPhone && custPhone && bPhone === custPhone);
+                    });
+                }
+
+                const lastBooking = completedBookings[0] || reviewedBooking || customerBookings[0];
                 const lastJobDate = lastBooking ? new Date(lastBooking.date).toLocaleDateString() : 'Unknown';
-                const lastJobTitle = lastBooking ? lastBooking.title : 'Service';
-                const review = lastBooking ? bookingReviews[lastBooking.id] : null;
+                const lastJobTitle = lastBooking ? (lastBooking.title || 'Service') : 'Service';
+                const review = reviewedBooking ? bookingReviews[reviewedBooking.id] : null;
+                const bookingForAction = reviewedBooking || lastBooking || {
+                    id: Object.keys(bookingReviews).find(bid => {
+                        const rev = bookingReviews[bid];
+                        if (!rev?.googleReview) return false;
+                        const b = bookings.find(bk => bk.id === bid);
+                        if (!b) return false;
+                        const bName = (b.customer || '').toLowerCase().trim();
+                        return (b.customerId && customer.id && b.customerId === customer.id) ||
+                               (bName && custName && (bName === custName || bName.includes(custName) || custName.includes(bName)));
+                    }) || '',
+                    customer: customer.name,
+                    customerId: customer.id,
+                    title: 'Service',
+                    date: new Date().toISOString()
+                };
                 // Only real-review customers appear here — no staff-note-only path
                 return (
                     <div key={customer.id} className="bg-zinc-950 border border-zinc-800 p-4 rounded-xl flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 hover:border-zinc-700 transition-colors group">
@@ -510,7 +607,7 @@ export default function ReviewIntelligence({ customers, bookings }: ReviewIntell
                         <Badge variant="outline" className="bg-amber-500/10 text-amber-400 border-amber-500/30 text-[10px] uppercase font-black flex items-center gap-1">
                             <Sparkles className="w-2.5 h-2.5 fill-current" /> Google Review
                         </Badge>
-                        {review?.sentiment && (
+                        {review?.sentiment && review.sentiment !== 'no_response' && review.sentiment !== 'pending' && (
                             <Badge variant="outline" className={cn(
                                 "text-[10px] h-5 px-2 font-black tracking-tighter",
                                 review.sentiment === 'loved' ? "bg-emerald-500/10 text-emerald-400 border-emerald-500/20" :
@@ -525,7 +622,7 @@ export default function ReviewIntelligence({ customers, bookings }: ReviewIntell
                         <span className="flex items-center gap-1"><Zap className="w-3 h-3" /> {lastJobTitle}</span>
                         <span>&bull;</span>
                         <span>Last Job: {lastJobDate}</span>
-                        {review?.googleStars && (
+                        {Boolean(review?.googleStars && review.googleStars > 0) && (
                             <>
                             <span>&bull;</span>
                             <span className="flex items-center gap-1 text-amber-500">
@@ -534,24 +631,29 @@ export default function ReviewIntelligence({ customers, bookings }: ReviewIntell
                             </>
                         )}
                         </div>
+                        {review?.googleReviewText && (
+                            <p className="text-xs text-zinc-400 mt-2 italic bg-zinc-900/50 p-2.5 rounded-lg border border-zinc-800/80 line-clamp-3">
+                                "{review.googleReviewText}"
+                            </p>
+                        )}
                     </div>
                     <div className="flex items-center gap-2 w-full sm:w-auto shrink-0">
-                        {lastBooking && (
+                        {bookingForAction && (
                         <Button 
                             size="sm"
                             variant="outline"
                             className="h-8 bg-zinc-900 border-zinc-700 text-zinc-300 hover:text-white hover:bg-zinc-800 text-xs px-3"
-                            onClick={() => openReview(lastBooking)}
+                            onClick={() => openReview(bookingForAction, customer)}
                         >
                             <Edit className="w-3 h-3 mr-1"/>Edit
                         </Button>
                         )}
-                        {lastBooking && (
+                        {bookingForAction && (
                         <Button 
                             size="sm"
                             variant="ghost"
                             className="h-8 w-8 p-0 text-red-500 hover:text-red-400 hover:bg-red-500/10"
-                            onClick={() => clearReview(lastBooking)}
+                            onClick={() => clearReview(bookingForAction, customer)}
                             title="Clear Review"
                         >
                             <Trash2 className="w-4 h-4" />
@@ -604,7 +706,7 @@ export default function ReviewIntelligence({ customers, bookings }: ReviewIntell
                 <div className="grid grid-cols-2 gap-4">
                     <div className="space-y-2">
                         <Label className="text-xs font-bold uppercase tracking-wider text-zinc-500">Customer Sentiment</Label>
-                        <Select value={reviewForm.sentiment} onValueChange={v => setReviewForm(prev => ({ ...prev, sentiment: v }))}>
+                        <Select value={reviewForm.sentiment || "no_response"} onValueChange={v => setReviewForm(prev => ({ ...prev, sentiment: v }))}>
                             <SelectTrigger className={cn(
                                 "bg-zinc-900 border-zinc-800 text-zinc-100",
                                 reviewForm.sentiment === 'loved' && "border-emerald-500/30 text-emerald-400",
@@ -626,7 +728,7 @@ export default function ReviewIntelligence({ customers, bookings }: ReviewIntell
                             "flex items-center gap-4 h-10 rounded-md border px-3 transition-colors",
                             reviewForm.googleReview ? "bg-amber-500/5 border-amber-500/30" : "bg-zinc-900 border-zinc-800"
                         )}>
-                            <Switch checked={reviewForm.googleReview} onCheckedChange={v => setReviewForm(prev => ({ ...prev, googleReview: v }))} />
+                            <Switch checked={reviewForm.googleReview} onCheckedChange={v => setReviewForm(prev => ({ ...prev, googleReview: v, googleStars: v && (!prev.googleStars || prev.googleStars === 0) ? 5 : prev.googleStars }))} />
                             <span className={cn("text-xs font-bold", reviewForm.googleReview ? "text-amber-500" : "text-zinc-500")}>
                                 {reviewForm.googleReview ? 'Review Received' : 'No Review Yet'}
                             </span>

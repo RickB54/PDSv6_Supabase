@@ -791,9 +791,9 @@ export function BookingsAnalytics({ bookings, customers, invoices = [], estimate
     const [reviewForm, setReviewForm] = useState({
         performance: "",
         mistakes: "",
-        sentiment: "satisfied", // loved, satisfied, disappointed
+        sentiment: "no_response", // loved, satisfied, disappointed
         googleReview: false,
-        googleStars: 5,
+        googleStars: 0,
         googleReviewText: ""
     });
 
@@ -832,6 +832,7 @@ export function BookingsAnalytics({ bookings, customers, invoices = [], estimate
                     }).eq('id', customerToUpdate.id);
                 }
                 if (onRefresh) onRefresh();
+                window.dispatchEvent(new CustomEvent('refresh-analytics'));
             } catch (err) { console.error(err); }
         }
 
@@ -874,6 +875,7 @@ export function BookingsAnalytics({ bookings, customers, invoices = [], estimate
                     }).eq('id', customerToUpdate.id);
                 }
                 if (onRefresh) onRefresh();
+                window.dispatchEvent(new CustomEvent('refresh-analytics'));
             } catch (err) { console.error(err); }
         }
         
@@ -882,15 +884,22 @@ export function BookingsAnalytics({ bookings, customers, invoices = [], estimate
 
     const openReview = (booking: any) => {
         setSelectedBookingForReview(booking);
-        const existing = bookingReviews[booking.id] || {
+        const existing = (booking?.id ? bookingReviews[booking.id] : null) || {
             performance: "",
             mistakes: "",
-            sentiment: "satisfied",
+            sentiment: "no_response",
             googleReview: false,
             googleStars: 5,
             googleReviewText: ""
         };
-        setReviewForm(existing);
+        setReviewForm({
+            performance: existing.performance || "",
+            mistakes: existing.mistakes || "",
+            sentiment: (existing.sentiment && existing.sentiment !== 'pending') ? existing.sentiment : "no_response",
+            googleReview: !!existing.googleReview,
+            googleStars: Number(existing.googleStars) > 0 ? Number(existing.googleStars) : (existing.googleReview ? 5 : 5),
+            googleReviewText: existing.googleReviewText || ""
+        });
         setIsReviewModalOpen(true);
     };
 
@@ -6375,7 +6384,7 @@ export function BookingsAnalytics({ bookings, customers, invoices = [], estimate
                                     "flex items-center gap-4 h-10 rounded-md border px-3 transition-colors",
                                     reviewForm.googleReview ? "bg-amber-500/5 border-amber-500/30" : "bg-zinc-900 border-zinc-800"
                                 )}>
-                                    <Switch checked={reviewForm.googleReview} onCheckedChange={v => setReviewForm(prev => ({ ...prev, googleReview: v }))} />
+                                    <Switch checked={reviewForm.googleReview} onCheckedChange={v => setReviewForm(prev => ({ ...prev, googleReview: v, googleStars: v && (!prev.googleStars || prev.googleStars === 0) ? 5 : prev.googleStars }))} />
                                     <span className={cn("text-xs font-bold", reviewForm.googleReview ? "text-amber-500" : "text-zinc-500")}>
                                         {reviewForm.googleReview ? 'Review Received' : 'No Review Yet'}
                                     </span>
