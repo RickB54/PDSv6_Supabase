@@ -12,6 +12,7 @@ import { useDemoMode } from '@/contexts/DemoContext';
 import {
   calculateCycleStats,
   calculatePercent,
+  formatCycleRange,
   formatGbValue,
   formatLastUpdated,
   formatLimitValue,
@@ -45,6 +46,7 @@ export const SupabaseEgressAnalyticsBar: React.FC = () => {
 
   const effectiveUrl = resolveUsageUrl(state.usageUrl);
   const cycleStats = calculateCycleStats(usedNum, state.cycleStart, state.cycleEnd);
+  const cycleRange = formatCycleRange(state.cycleStart, state.cycleEnd);
   const projectedPct =
     cycleStats.projectedGb !== null ? calculatePercent(cycleStats.projectedGb, limitNum) : 0;
   const projectedStyles = getThresholdStyles(getThresholdLevel(projectedPct));
@@ -95,6 +97,20 @@ export const SupabaseEgressAnalyticsBar: React.FC = () => {
               />
             </div>
 
+            {cycleRange ? (
+              <span className="text-[11px] text-zinc-400 tabular-nums whitespace-nowrap">
+                Cycle: <span className="text-zinc-200 font-medium">{cycleRange}</span>
+              </span>
+            ) : (
+              <button
+                type="button"
+                onClick={goToEgressSettings}
+                className="text-[11px] text-sky-400 hover:text-sky-300 underline underline-offset-2 whitespace-nowrap transition-colors"
+              >
+                Cycle: not set
+              </button>
+            )}
+
             {stale && (
               <span className="hidden md:inline-flex items-center gap-1 rounded-full bg-amber-500/15 border border-amber-500/40 px-2 py-0.5 text-[10px] font-semibold text-amber-300">
                 <AlertTriangle className="w-2.5 h-2.5" />
@@ -141,6 +157,22 @@ export const SupabaseEgressAnalyticsBar: React.FC = () => {
                     <span className="font-semibold text-zinc-100 tabular-nums">
                       {cycleStats.daysLeft !== null ? cycleStats.daysLeft : '—'}
                     </span>
+                  </span>
+                  <span>
+                    Cycle:{' '}
+                    {cycleRange ? (
+                      <span className="font-semibold text-zinc-100 tabular-nums">
+                        {cycleRange}
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={goToEgressSettings}
+                        className="font-semibold text-sky-400 hover:text-sky-300 underline underline-offset-2 transition-colors"
+                      >
+                        not set
+                      </button>
+                    )}
                   </span>
                   <span>
                     Projected end-of-cycle:{' '}

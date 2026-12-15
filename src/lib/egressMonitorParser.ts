@@ -42,6 +42,7 @@ export interface ParseUsageResult {
   missingLabels: string[];
   cycleStart?: string;
   cycleEnd?: string;
+  cycleDateError?: string;
 }
 
 export interface CycleStats {
@@ -56,7 +57,8 @@ export interface MetricDefinition {
   label: string;
   defaultLimit: number;
   defaultUnit: EgressMetricUnit;
-  aliases: RegExp[];
+  /** Exact lowercase labels accepted (never substring-matched). */
+  exactLabels: string[];
 }
 
 export const METRIC_DEFINITIONS: MetricDefinition[] = [
@@ -65,62 +67,42 @@ export const METRIC_DEFINITIONS: MetricDefinition[] = [
     label: 'Egress',
     defaultLimit: 5,
     defaultUnit: 'GB',
-    aliases: [
-      /^(?:total\s+)?egress$/i,
-      /\begress\b/i,
-    ],
+    exactLabels: ['egress'],
   },
   {
     key: 'database_size',
     label: 'Database size',
     defaultLimit: 500,
     defaultUnit: 'MB',
-    aliases: [
-      /^database\s+size$/i,
-      /\bdatabase\s+size\b/i,
-    ],
+    exactLabels: ['database size'],
   },
   {
     key: 'mau',
     label: 'Monthly active users',
     defaultLimit: 50000,
     defaultUnit: 'count',
-    aliases: [
-      /^monthly\s+active\s+users$/i,
-      /\bmonthly\s+active\s+users\b/i,
-      /\bmau\b/i,
-    ],
+    exactLabels: ['monthly active users'],
   },
   {
     key: 'file_storage',
     label: 'File storage',
     defaultLimit: 1,
     defaultUnit: 'GB',
-    aliases: [
-      /^file\s+storage(?:\s+size)?$/i,
-      /\bfile\s+storage\b/i,
-      /\bstorage\s+size\b/i,
-    ],
+    exactLabels: ['storage size', 'file storage'],
   },
   {
     key: 'log_ingestion',
     label: 'Log Ingestion',
     defaultLimit: 1,
     defaultUnit: 'GB',
-    aliases: [
-      /^log\s+ingestion$/i,
-      /\blog\s+ingestion\b/i,
-    ],
+    exactLabels: ['log ingestion'],
   },
   {
     key: 'log_query',
     label: 'Log Query',
     defaultLimit: 100,
     defaultUnit: 'GB',
-    aliases: [
-      /^log\s+query$/i,
-      /\blog\s+query\b/i,
-    ],
+    exactLabels: ['log query'],
   },
 ];
 
@@ -184,16 +166,25 @@ export function calculatePercent(used: number, limit: number): number {
 
 export function formatPercent(used: number, limit: number): string {
   const pct = calculatePercent(used, limit);
+  if (pct > 0 && pct < 0.1) {
+    return '<0.1%';
+  }
   return `${pct.toFixed(1)}%`;
 }
 
 /**
- * Formats GB values so small values like 0.01 always show 2 decimals
- * and are never rounded down to 0.0.
+ * Formats GB values:
+ * - 0 -> '0' (or '0.00' when forceTwoDecimals)
+ * - 0 < val < 0.01 -> 3 decimals (e.g. 0.003 -> '0.003'), never '0.00' or '0'
+ * - val >= 0.01 -> 2 decimals for fractional or < 10 values (e.g. 0.01 -> '0.01')
  */
 export function formatGbValue(val: number, forceTwoDecimals = false): string {
   if (!Number.isFinite(val) || val <= 0) {
     return forceTwoDecimals ? '0.00' : '0';
+  }
+  if (val < 0.01) {
+    const fixed3 = val.toFixed(3);
+    return Number(fixed3) === 0 ? '<0.001' : fixed3;
   }
   if (forceTwoDecimals || val < 10 || !Number.isInteger(val)) {
     return val.toFixed(2);
@@ -223,9 +214,13 @@ export function formatMetricUsedValue(val: number, unit: EgressMetricUnit): stri
     if (Number.isInteger(val)) {
       return val.toLocaleString('en-US');
     }
+    if (val < 0.01) {
+      const fixed3 = val.toFixed(3);
+      return Number(fixed3) === 0 ? '<0.001' : fixed3;
+    }
     return val.toFixed(2);
   }
-  // GB: always 2 decimals for small or fractional values so 0.01 never rounds to 0.0
+  // GB: 3 decimals when 0 < val < 0.01; 2 decimals for >= 0.01
   return formatGbValue(val, val < 10);
 }
 
@@ -279,16 +274,46 @@ export function getThresholdStyles(level: ThresholdLevel): {
   }
 }
 
-function parseIsoDateLocal(dateStr?: string | null): Date | null {
+function parseIsoDateParts(
+  dateStr?: string | null
+): { year: number; month: number; day: number } | null {
   if (!dateStr) return null;
   const m = String(dateStr).trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
   if (!m) return null;
   const year = Number(m[1]);
-  const month = Number(m[2]) - 1;
+  const month = Number(m[2]);
   const day = Number(m[3]);
-  const d = new Date(year, month, day);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  return { year, month, day };
+}
+
+function parseIsoDateLocal(dateStr?: string | null): Date | null {
+  const parts = parseIsoDateParts(dateStr);
+  if (!parts) return null;
+  const d = new Date(parts.year, parts.month - 1, parts.day);
   if (Number.isNaN(d.getTime())) return null;
   return d;
+}
+
+/**
+ * Formats YYYY-MM-DD as MM/DD/YYYY using local date parts (zero timezone shift).
+ */
+export function formatCycleDate(dateStr?: string | null): string | null {
+  const parts = parseIsoDateParts(dateStr);
+  if (!parts) return null;
+  const mm = String(parts.month).padStart(2, '0');
+  const dd = String(parts.day).padStart(2, '0');
+  return `${mm}/${dd}/${parts.year}`;
+}
+
+export function formatCycleRange(
+  cycleStart?: string | null,
+  cycleEnd?: string | null
+): string | null {
+  const s = formatCycleDate(cycleStart);
+  const e = formatCycleDate(cycleEnd);
+  if (!s || !e) return null;
+  return `${s} – ${e}`;
 }
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
@@ -352,8 +377,18 @@ export function formatLastUpdated(updatedAt?: string | null): string {
 }
 
 function stripMarkdownLinks(line: string): string {
-  // Replace [Label](https://...) with Label
-  return line.replace(/\[([^\]]+)\]\([^)]*\)/g, '$1');
+  // Replace [Label](https://...) with Label (trimmed inside)
+  return line.replace(/\[([^\]]*)\]\([^)]*\)/g, '$1');
+}
+
+function normalizeLabelText(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^[-*•]+\s*/, '')
+    .replace(/\s*[:–—-]+\s*$/, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
 }
 
 function parseNumericToken(token: string): number {
@@ -362,24 +397,29 @@ function parseNumericToken(token: string): number {
   return Number.isFinite(n) ? n : NaN;
 }
 
+function roundClean(value: number): number {
+  return Math.round(value * 1_000_000) / 1_000_000;
+}
+
 function convertToUnit(
   value: number,
   fromUnit: string | undefined,
-  targetUnit: EgressMetricUnit
+  targetUnit: EgressMetricUnit,
+  gbToMbFactor = 1024
 ): number {
   if (!fromUnit || targetUnit === 'count') return value;
   const from = fromUnit.toUpperCase();
   if (from === targetUnit) return value;
 
   if (targetUnit === 'GB') {
-    if (from === 'MB') return value / 1024;
-    if (from === 'KB') return value / (1024 * 1024);
-    if (from === 'B' || from === 'BYTES') return value / (1024 * 1024 * 1024);
-    if (from === 'TB') return value * 1024;
+    if (from === 'MB') return value / gbToMbFactor;
+    if (from === 'KB') return value / (gbToMbFactor * 1024);
+    if (from === 'B' || from === 'BYTES') return value / (gbToMbFactor * 1024 * 1024);
+    if (from === 'TB') return value * gbToMbFactor;
   }
 
   if (targetUnit === 'MB') {
-    if (from === 'GB') return value * 1024;
+    if (from === 'GB') return value * gbToMbFactor;
     if (from === 'KB') return value / 1024;
     if (from === 'B' || from === 'BYTES') return value / (1024 * 1024);
   }
@@ -404,6 +444,29 @@ function extractPairFromText(
 
   if (Number.isNaN(rawUsed) || Number.isNaN(rawLimit)) return null;
 
+  const effectiveUsedUnit =
+    rawUsedUnit || rawLimitUnit || (def.defaultUnit === 'count' ? undefined : def.defaultUnit);
+  const effectiveLimitUnit =
+    rawLimitUnit || rawUsedUnit || (def.defaultUnit === 'count' ? undefined : def.defaultUnit);
+
+  // Database size from Usage page is given in GB (e.g. 0.048 / 0.5 GB) -> convert to MB (48 / 500 MB) using decimal 1000
+  if (
+    def.key === 'database_size' &&
+    effectiveLimitUnit === 'GB' &&
+    rawLimit <= 1
+  ) {
+    const usedMb = roundClean(convertToUnit(rawUsed, effectiveUsedUnit, 'MB', 1000));
+    const limitMb = roundClean(convertToUnit(rawLimit, effectiveLimitUnit, 'MB', 1000));
+    return {
+      key: def.key,
+      label: def.label,
+      used: usedMb,
+      limit: limitMb,
+      unit: 'MB',
+      percent: calculatePercent(usedMb, limitMb),
+    };
+  }
+
   let finalUnit: EgressMetricUnit = def.defaultUnit;
   if (def.defaultUnit !== 'count') {
     if (rawLimitUnit === 'GB' || rawLimitUnit === 'MB') {
@@ -413,11 +476,8 @@ function extractPairFromText(
     }
   }
 
-  const effectiveUsedUnit = rawUsedUnit || rawLimitUnit || (finalUnit === 'count' ? undefined : finalUnit);
-  const effectiveLimitUnit = rawLimitUnit || rawUsedUnit || (finalUnit === 'count' ? undefined : finalUnit);
-
-  const used = convertToUnit(rawUsed, effectiveUsedUnit, finalUnit);
-  const limit = convertToUnit(rawLimit, effectiveLimitUnit, finalUnit);
+  const used = roundClean(convertToUnit(rawUsed, effectiveUsedUnit, finalUnit));
+  const limit = roundClean(convertToUnit(rawLimit, effectiveLimitUnit, finalUnit));
 
   return {
     key: def.key,
@@ -429,8 +489,47 @@ function extractPairFromText(
   };
 }
 
+function matchExactMetricDefinition(line: string): {
+  def: MetricDefinition;
+  remainder: string;
+} | null {
+  const pairMatch = line.match(PAIR_REGEX);
+  const labelSegment = pairMatch && pairMatch.index !== undefined
+    ? line.slice(0, pairMatch.index)
+    : line;
+  const remainder = pairMatch && pairMatch.index !== undefined
+    ? line.slice(pairMatch.index)
+    : '';
+
+  const normalized = normalizeLabelText(labelSegment);
+  if (!normalized) return null;
+
+  for (const def of METRIC_DEFINITIONS) {
+    if (def.exactLabels.includes(normalized)) {
+      return { def, remainder };
+    }
+  }
+  return null;
+}
+
+function isAnyKnownLabelLine(line: string): boolean {
+  const pairMatch = line.match(PAIR_REGEX);
+  if (pairMatch) return false;
+  const normalized = normalizeLabelText(line);
+  if (!normalized) return false;
+  return METRIC_DEFINITIONS.some((def) => def.exactLabels.includes(normalized));
+}
+
 function toIsoDate(year: number, month: number, day: number): string | undefined {
   if (year < 2000 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) {
+    return undefined;
+  }
+  const check = new Date(year, month - 1, day);
+  if (
+    check.getFullYear() !== year ||
+    check.getMonth() !== month - 1 ||
+    check.getDate() !== day
+  ) {
     return undefined;
   }
   const mm = String(month).padStart(2, '0');
@@ -453,37 +552,118 @@ const MONTH_MAP: Record<string, number> = {
   dec: 12, december: 12,
 };
 
-function parseSingleLooseDate(raw: string): string | undefined {
-  const s = raw.trim();
-  const iso = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
-  if (iso) return toIsoDate(Number(iso[1]), Number(iso[2]), Number(iso[3]));
-
-  const slash = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
-  if (slash) return toIsoDate(Number(slash[3]), Number(slash[1]), Number(slash[2]));
-
-  const named = s.match(/^([A-Za-z]{3,9})\s+(\d{1,2}),?\s+(\d{4})$/);
-  if (named) {
-    const m = MONTH_MAP[named[1].toLowerCase()];
-    if (m) return toIsoDate(Number(named[3]), m, Number(named[2]));
-  }
-
-  return undefined;
+interface LooseDateParts {
+  year?: number;
+  month: number;
+  day: number;
 }
 
-function extractCycleDates(text: string): { cycleStart?: string; cycleEnd?: string } {
-  const dateToken =
-    '(?:\\d{4}-\\d{1,2}-\\d{1,2}|\\d{1,2}\\/\\d{1,2}\\/\\d{4}|[A-Za-z]{3,9}\\s+\\d{1,2},?\\s+\\d{4})';
-  const rangeRegex = new RegExp(
-    `(${dateToken})\\s*(?:-|–|—|to)\\s*(${dateToken})`,
-    'i'
-  );
-  const match = text.match(rangeRegex);
-  if (!match) return {};
-  const cycleStart = parseSingleLooseDate(match[1]);
-  const cycleEnd = parseSingleLooseDate(match[2]);
-  if (cycleStart && cycleEnd) {
+function parseLooseDateParts(raw: string): LooseDateParts | null {
+  const s = raw.trim();
+
+  // YYYY-MM-DD
+  const iso = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+  if (iso) {
+    return { year: Number(iso[1]), month: Number(iso[2]), day: Number(iso[3]) };
+  }
+
+  // MM/DD/YYYY
+  const slash = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+  if (slash) {
+    return { year: Number(slash[3]), month: Number(slash[1]), day: Number(slash[2]) };
+  }
+
+  // DD Mon YYYY or DD Month YYYY (with optional comma)
+  const dayFirstWithYear = s.match(/^(\d{1,2})\s+([A-Za-z]{3,9}),?\s+(\d{4})$/);
+  if (dayFirstWithYear) {
+    const m = MONTH_MAP[dayFirstWithYear[2].toLowerCase()];
+    if (m) return { year: Number(dayFirstWithYear[3]), month: m, day: Number(dayFirstWithYear[1]) };
+  }
+
+  // DD Mon (no year)
+  const dayFirstNoYear = s.match(/^(\d{1,2})\s+([A-Za-z]{3,9})$/);
+  if (dayFirstNoYear) {
+    const m = MONTH_MAP[dayFirstNoYear[2].toLowerCase()];
+    if (m) return { month: m, day: Number(dayFirstNoYear[1]) };
+  }
+
+  // Mon DD, YYYY or Month DD, YYYY
+  const monthFirstWithYear = s.match(/^([A-Za-z]{3,9})\s+(\d{1,2}),?\s+(\d{4})$/);
+  if (monthFirstWithYear) {
+    const m = MONTH_MAP[monthFirstWithYear[1].toLowerCase()];
+    if (m) {
+      return {
+        year: Number(monthFirstWithYear[3]),
+        month: m,
+        day: Number(monthFirstWithYear[2]),
+      };
+    }
+  }
+
+  // Mon DD (no year)
+  const monthFirstNoYear = s.match(/^([A-Za-z]{3,9})\s+(\d{1,2})$/);
+  if (monthFirstNoYear) {
+    const m = MONTH_MAP[monthFirstNoYear[1].toLowerCase()];
+    if (m) return { month: m, day: Number(monthFirstNoYear[2]) };
+  }
+
+  return null;
+}
+
+const SINGLE_DATE_PATTERN =
+  '(?:\\d{4}-\\d{1,2}-\\d{1,2}|\\d{1,2}\\/\\d{1,2}\\/\\d{4}|\\d{1,2}\\s+[A-Za-z]{3,9}(?:,?\\s+\\d{4})?|[A-Za-z]{3,9}\\s+\\d{1,2}(?:,?\\s+\\d{4})?)';
+
+const RANGE_LINE_REGEX = new RegExp(
+  `^(?:(?:billing\\s+(?:cycle|period)|current\\s+billing\\s+cycle)\\s*[:\\-]?\\s*)?(${SINGLE_DATE_PATTERN})\\s*(?:-|–|—|\\bto\\b)\\s*(${SINGLE_DATE_PATTERN})$`,
+  'i'
+);
+
+function extractBillingPeriodFromLines(lines: string[]): {
+  cycleStart?: string;
+  cycleEnd?: string;
+  cycleDateError?: string;
+} {
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    const match = line.match(RANGE_LINE_REGEX);
+    if (!match) continue;
+
+    const startParts = parseLooseDateParts(match[1]);
+    const endParts = parseLooseDateParts(match[2]);
+    if (!startParts || !endParts) continue;
+
+    // Require at least the end date to have a year
+    if (!endParts.year) continue;
+    const endYear = endParts.year;
+
+    let startYear = startParts.year;
+    if (!startYear) {
+      // Cross-year inference when first date omits year (e.g. "Dec 4 - Jan 4, 2027")
+      startYear =
+        startParts.month > endParts.month ||
+        (startParts.month === endParts.month && startParts.day > endParts.day)
+          ? endYear - 1
+          : endYear;
+    }
+
+    const cycleStart = toIsoDate(startYear, startParts.month, startParts.day);
+    const cycleEnd = toIsoDate(endYear, endParts.month, endParts.day);
+    if (!cycleStart || !cycleEnd) continue;
+
+    const startDate = parseIsoDateLocal(cycleStart);
+    const endDate = parseIsoDateLocal(cycleEnd);
+    if (!startDate || !endDate) continue;
+
+    if (endDate.getTime() < startDate.getTime()) {
+      return {
+        cycleDateError:
+          'Billing period end date is before start date — kept saved dates.',
+      };
+    }
+
     return { cycleStart, cycleEnd };
   }
+
   return {};
 }
 
@@ -498,35 +678,31 @@ export function parseSupabaseFreePlanUsage(rawText: string): ParseUsageResult {
 
   for (let i = 0; i < normalizedLines.length; i++) {
     const line = normalizedLines[i];
-    for (const def of METRIC_DEFINITIONS) {
-      if (metrics[def.key]) continue;
+    const matched = matchExactMetricDefinition(line);
+    if (!matched) continue;
 
-      const matchesAlias = def.aliases.some((re) => re.test(line));
-      if (!matchesAlias) continue;
+    const { def, remainder } = matched;
+    if (metrics[def.key]) continue;
 
-      // 1. Try the same line (after stripping the label itself if possible)
-      const sameLineParsed = extractPairFromText(line, def);
+    // 1. Same-line value (e.g. "Egress: 0 / 5 GB" or "[Egress](...) 0.42 / 5 GB")
+    if (remainder) {
+      const sameLineParsed = extractPairFromText(remainder, def);
       if (sameLineParsed) {
         metrics[def.key] = sameLineParsed;
+        continue;
+      }
+    }
+
+    // 2. Multi-line value on the next 1-2 lines (Usage page format: label line followed by value line)
+    for (let offset = 1; offset <= 2 && i + offset < normalizedLines.length; offset++) {
+      const nextLine = normalizedLines[i + offset];
+      if (isAnyKnownLabelLine(nextLine)) break;
+
+      const nextParsed = extractPairFromText(nextLine, def);
+      if (nextParsed) {
+        metrics[def.key] = nextParsed;
         break;
       }
-
-      // 2. Look ahead up to 2 lines (handles multi-line Supabase cards)
-      for (let offset = 1; offset <= 2 && i + offset < normalizedLines.length; offset++) {
-        const nextLine = normalizedLines[i + offset];
-        // Stop lookahead if the next line is clearly another metric label
-        const hitsOtherMetric = METRIC_DEFINITIONS.some(
-          (other) => other.key !== def.key && other.aliases.some((re) => re.test(nextLine))
-        );
-        if (hitsOtherMetric) break;
-
-        const nextParsed = extractPairFromText(nextLine, def);
-        if (nextParsed) {
-          metrics[def.key] = nextParsed;
-          break;
-        }
-      }
-      if (metrics[def.key]) break;
     }
   }
 
@@ -536,7 +712,8 @@ export function parseSupabaseFreePlanUsage(rawText: string): ParseUsageResult {
     (k) => METRIC_DEFINITIONS.find((d) => d.key === k)?.label ?? k
   );
 
-  const { cycleStart, cycleEnd } = extractCycleDates(normalizedLines.join('\n'));
+  const { cycleStart, cycleEnd, cycleDateError } =
+    extractBillingPeriodFromLines(normalizedLines);
 
   return {
     metrics,
@@ -545,5 +722,6 @@ export function parseSupabaseFreePlanUsage(rawText: string): ParseUsageResult {
     missingLabels,
     cycleStart,
     cycleEnd,
+    cycleDateError,
   };
 }

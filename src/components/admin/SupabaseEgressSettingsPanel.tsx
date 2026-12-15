@@ -27,6 +27,7 @@ import {
   calculateCycleStats,
   calculatePercent,
   createEmptyMetrics,
+  formatCycleRange,
   formatGbValue,
   formatLastUpdated,
   formatLimitValue,
@@ -117,6 +118,7 @@ export const SupabaseEgressSettingsPanel: React.FC = () => {
   const barWidth = usedNum > 0 ? Math.max(Math.min(percent, 100), 1.5) : 0;
 
   const cycleStats = calculateCycleStats(usedNum, state.cycleStart, state.cycleEnd);
+  const cycleRange = formatCycleRange(state.cycleStart, state.cycleEnd);
   const projectedPct =
     cycleStats.projectedGb !== null ? calculatePercent(cycleStats.projectedGb, limitNum) : 0;
   const projectedStyles = getThresholdStyles(getThresholdLevel(projectedPct));
@@ -158,17 +160,20 @@ export const SupabaseEgressSettingsPanel: React.FC = () => {
     const nextLimit = egressMetric && egressMetric.limit > 0 ? egressMetric.limit : limitNum;
     const nextUsed = egressMetric ? egressMetric.used : usedNum;
 
-    // Keep existing billing cycle dates unless the paste explicitly includes cycle dates
-    const nextCycleStart = parsed.cycleStart || cycleStartInput || null;
-    const nextCycleEnd = parsed.cycleEnd || cycleEndInput || null;
+    // Keep existing billing cycle dates unless the paste explicitly includes a valid cycle range
+    const hasValidParsedCycle = Boolean(parsed.cycleStart && parsed.cycleEnd);
+    const nextCycleStart = hasValidParsedCycle ? parsed.cycleStart! : cycleStartInput || null;
+    const nextCycleEnd = hasValidParsedCycle ? parsed.cycleEnd! : cycleEndInput || null;
 
     const urlCheck = validateUsageUrl(usageUrlInput);
     const linkToSave = urlCheck.valid ? urlCheck.normalized : DEFAULT_PAD_USAGE_URL;
 
     setPlanLimitInput(String(nextLimit));
     setUsedGbInput(String(nextUsed));
-    if (parsed.cycleStart) setCycleStartInput(parsed.cycleStart);
-    if (parsed.cycleEnd) setCycleEndInput(parsed.cycleEnd);
+    if (hasValidParsedCycle) {
+      setCycleStartInput(parsed.cycleStart!);
+      setCycleEndInput(parsed.cycleEnd!);
+    }
 
     const res = await saveSettings(
       {
@@ -183,24 +188,37 @@ export const SupabaseEgressSettingsPanel: React.FC = () => {
     );
 
     const timeLabel = formatLastUpdated(nowIso);
+    const parsedRangeLabel = hasValidParsedCycle
+      ? formatCycleRange(parsed.cycleStart, parsed.cycleEnd)
+      : null;
+    const missingSuffix =
+      parsed.missingLabels.length > 0
+        ? ` Missing: ${parsed.missingLabels.join(', ')}.`
+        : '';
+    const metricCountPhrase =
+      parsed.missingLabels.length > 0
+        ? `${parsed.foundKeys.length} of 6 plan metrics`
+        : '6 plan metrics';
+
     if (res.error) {
-      const partialNote =
-        parsed.missingLabels.length > 0
-          ? ` Missing: ${parsed.missingLabels.join(', ')}.`
-          : '';
       setPasteStatus({
         tone: 'error',
-        message: `Parsed ${parsed.foundKeys.length} metric(s) locally, but cloud save failed: ${res.error}.${partialNote}`,
+        message: `Parsed ${parsed.foundKeys.length} metric(s) locally, but cloud save failed: ${res.error}.${missingSuffix}`,
       });
-    } else if (parsed.missingLabels.length > 0) {
+    } else if (parsed.cycleDateError) {
       setPasteStatus({
         tone: 'warning',
-        message: `Imported ${parsed.foundKeys.length} of 6 plan metrics and saved (${timeLabel}). Missing: ${parsed.missingLabels.join(', ')}.`,
+        message: `Imported ${metricCountPhrase} and saved (${timeLabel}). ${parsed.cycleDateError}${missingSuffix}`,
+      });
+    } else if (parsedRangeLabel) {
+      setPasteStatus({
+        tone: parsed.missingLabels.length > 0 ? 'warning' : 'info',
+        message: `Imported ${metricCountPhrase} and billing period ${parsedRangeLabel}, saved (${timeLabel}).${missingSuffix}`,
       });
     } else {
       setPasteStatus({
-        tone: 'info',
-        message: `Imported 6 plan metrics and saved (${timeLabel}).`,
+        tone: parsed.missingLabels.length > 0 ? 'warning' : 'info',
+        message: `Imported ${metricCountPhrase} and saved (${timeLabel}). Billing period not found in pasted text — kept saved dates.${missingSuffix}`,
       });
     }
     setPasteText('');
@@ -370,10 +388,19 @@ export const SupabaseEgressSettingsPanel: React.FC = () => {
 
               {/* Three stats row */}
               <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs text-zinc-400">
-                <div>
-                  Days left in cycle:{' '}
-                  <span className="font-semibold text-zinc-100 tabular-nums">
-                    {cycleStats.daysLeft !== null ? cycleStats.daysLeft : '—'}
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                  <span>
+                    Days left in cycle:{' '}
+                    <span className="font-semibold text-zinc-100 tabular-nums">
+                      {cycleStats.daysLeft !== null ? cycleStats.daysLeft : '—'}
+                    </span>
+                  </span>
+                  <span className="text-zinc-500">•</span>
+                  <span>
+                    Cycle:{' '}
+                    <span className="font-semibold text-zinc-200 tabular-nums">
+                      {cycleRange || 'not set'}
+                    </span>
                   </span>
                 </div>
 
