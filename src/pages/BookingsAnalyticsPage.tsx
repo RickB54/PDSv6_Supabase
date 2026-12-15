@@ -12,6 +12,7 @@ import { Badge } from "@/components/ui/badge";
 import { useToast } from "@/hooks/use-toast";
 import { useNavigate } from "react-router-dom";
 import { useDemoMode } from "@/contexts/DemoContext";
+import { SupabaseEgressAnalyticsBar } from "@/components/analytics/SupabaseEgressAnalyticsBar";
 
 export type AnalyticsTab = 'crm' | 'bi' | 'reviews' | 'employees' | 'profitability' | 'compensation';
 
@@ -136,6 +137,8 @@ export default function BookingsAnalyticsPage() {
     return (
         <div className="min-h-screen bg-background text-foreground w-full max-w-[100vw]">
             <PageHeader title="Analytics & CRM" subtitle="Booking insights and customer follow-up tracking" />
+
+            <SupabaseEgressAnalyticsBar />
             
             <div className="sticky top-[var(--header-total-height,64px)] z-40 bg-zinc-950/95 backdrop-blur-xl shadow-2xl flex flex-col transition-all">
                 {/* Tab Switcher */}

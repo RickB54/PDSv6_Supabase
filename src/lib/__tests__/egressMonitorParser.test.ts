@@ -1,0 +1,176 @@
+import { describe, expect, it } from 'vitest';
+import {
+  DEFAULT_PAD_USAGE_URL,
+  calculateCycleStats,
+  calculatePercent,
+  createEmptyMetrics,
+  formatGbValue,
+  formatMetricPair,
+  formatPercent,
+  getThresholdLevel,
+  isUpdateStale,
+  parseSupabaseFreePlanUsage,
+  resolveUsageUrl,
+  validateUsageUrl,
+} from '../egressMonitorParser';
+
+describe('parseSupabaseFreePlanUsage', () => {
+  it('parses all 6 metrics from plain text multi-line Free plan usage', () => {
+    const sample = `
+Free plan usage
+Egress
+0.01 / 5 GB
+Database size
+44 / 500 MB
+Monthly active users
+1,250 / 50,000
+File storage
+0.00 / 1 GB
+Log Ingestion
+0.25 / 1 GB
+Log Query
+12.5 / 100 GB
+`;
+    const res = parseSupabaseFreePlanUsage(sample);
+    expect(res.foundKeys).toHaveLength(6);
+    expect(res.missingKeys).toHaveLength(0);
+    expect(res.metrics.egress?.used).toBeCloseTo(0.01, 5);
+    expect(res.metrics.egress?.limit).toBe(5);
+    expect(res.metrics.egress?.unit).toBe('GB');
+
+    expect(res.metrics.database_size?.used).toBe(44);
+    expect(res.metrics.database_size?.limit).toBe(500);
+    expect(res.metrics.database_size?.unit).toBe('MB');
+
+    expect(res.metrics.mau?.used).toBe(1250);
+    expect(res.metrics.mau?.limit).toBe(50000);
+    expect(res.metrics.mau?.unit).toBe('count');
+
+    expect(res.metrics.file_storage?.used).toBe(0);
+    expect(res.metrics.file_storage?.limit).toBe(1);
+
+    expect(res.metrics.log_ingestion?.used).toBeCloseTo(0.25, 5);
+    expect(res.metrics.log_query?.used).toBeCloseTo(12.5, 5);
+  });
+
+  it('parses markdown-link formatted lines', () => {
+    const sample = `
+- [Egress](https://supabase.com/dashboard/org/test/usage) 0.42 / 5 GB
+- [Database size](https://supabase.com/dashboard/org/test/usage) 128 / 500 MB
+- [Monthly active users](https://supabase.com/dashboard/org/test/usage) 2,345 / 50,000
+- [File storage](https://supabase.com/dashboard/org/test/usage) 0.15 / 1 GB
+- [Log Ingestion](https://supabase.com/dashboard/org/test/usage) 0.05 / 1 GB
+- [Log Query](https://supabase.com/dashboard/org/test/usage) 0 / 100 GB
+`;
+    const res = parseSupabaseFreePlanUsage(sample);
+    expect(res.foundKeys).toHaveLength(6);
+    expect(res.metrics.egress?.used).toBeCloseTo(0.42, 5);
+    expect(res.metrics.database_size?.used).toBe(128);
+    expect(res.metrics.mau?.used).toBe(2345);
+    expect(res.metrics.file_storage?.used).toBeCloseTo(0.15, 5);
+    expect(res.metrics.log_ingestion?.used).toBeCloseTo(0.05, 5);
+    expect(res.metrics.log_query?.used).toBe(0);
+  });
+
+  it('imports partial metrics and lists missing labels', () => {
+    const sample = `
+Egress: 0 / 5 GB
+Database size: 12 / 500 MB
+`;
+    const res = parseSupabaseFreePlanUsage(sample);
+    expect(res.foundKeys).toEqual(['egress', 'database_size']);
+    expect(res.missingLabels).toEqual([
+      'Monthly active users',
+      'File storage',
+      'Log Ingestion',
+      'Log Query',
+    ]);
+    expect(res.metrics.egress?.used).toBe(0);
+    expect(res.metrics.egress?.limit).toBe(5);
+  });
+
+  it('handles mixed MB and GB units accurately', () => {
+    const sample = `
+Egress
+512 MB / 5 GB
+Database size
+0.25 GB / 500 MB
+`;
+    const res = parseSupabaseFreePlanUsage(sample);
+    expect(res.metrics.egress?.unit).toBe('GB');
+    expect(res.metrics.egress?.used).toBeCloseTo(0.5, 4);
+    expect(res.metrics.database_size?.unit).toBe('MB');
+    expect(res.metrics.database_size?.used).toBeCloseTo(256, 2);
+  });
+
+  it('extracts optional billing cycle dates when present', () => {
+    const sample = `
+Billing cycle: Dec 1, 2026 - Dec 31, 2026
+Egress 0.01 / 5 GB
+`;
+    const res = parseSupabaseFreePlanUsage(sample);
+    expect(res.cycleStart).toBe('2026-12-01');
+    expect(res.cycleEnd).toBe('2026-12-31');
+  });
+});
+
+describe('formatting, thresholds, cycle projection, and URL validation', () => {
+  it('never rounds small values like 0.01 GB to 0.0', () => {
+    expect(formatGbValue(0.01, true)).toBe('0.01');
+    expect(formatGbValue(0.01, false)).toBe('0.01');
+    expect(formatGbValue(0, false)).toBe('0');
+    expect(formatPercent(0.01, 5)).toBe('0.2%');
+    expect(formatPercent(0, 5)).toBe('0.0%');
+    expect(calculatePercent(0.01, 5)).toBeCloseTo(0.2, 5);
+
+    const empty = createEmptyMetrics();
+    expect(formatMetricPair(empty.egress)).toBe('0 / 5 GB');
+    expect(formatMetricPair(empty.mau)).toBe('0 / 50,000');
+    expect(
+      formatMetricPair({
+        key: 'egress',
+        label: 'Egress',
+        used: 0.01,
+        limit: 5,
+        unit: 'GB',
+        percent: 0.2,
+      })
+    ).toBe('0.01 / 5 GB');
+  });
+
+  it('maps threshold levels accurately across boundaries', () => {
+    expect(getThresholdLevel(0)).toBe('green');
+    expect(getThresholdLevel(69.9)).toBe('green');
+    expect(getThresholdLevel(70)).toBe('yellow');
+    expect(getThresholdLevel(84.9)).toBe('yellow');
+    expect(getThresholdLevel(85)).toBe('orange');
+    expect(getThresholdLevel(94.9)).toBe('orange');
+    expect(getThresholdLevel(95)).toBe('red');
+    expect(getThresholdLevel(110)).toBe('red');
+  });
+
+  it('calculates days left and end-of-cycle projection', () => {
+    const now = new Date(2026, 11, 15); // Dec 15, 2026
+    const stats = calculateCycleStats(1.5, '2026-12-01', '2026-12-31', now);
+    expect(stats.daysLeft).toBe(16);
+    expect(stats.daysElapsed).toBe(15);
+    expect(stats.totalDays).toBe(31);
+    expect(stats.projectedGb).toBeCloseTo((1.5 / 15) * 31, 4);
+  });
+
+  it('detects stale updates older than 7 days', () => {
+    const now = new Date('2026-12-15T12:00:00Z');
+    expect(isUpdateStale(null, now)).toBe(false);
+    expect(isUpdateStale('2026-12-10T12:00:00Z', now)).toBe(false);
+    expect(isUpdateStale('2026-12-07T11:59:59Z', now)).toBe(true);
+  });
+
+  it('validates Supabase dashboard usage URLs and defaults to PAD org link', () => {
+    expect(resolveUsageUrl(null)).toBe(DEFAULT_PAD_USAGE_URL);
+    expect(resolveUsageUrl('https://evil.example.com')).toBe(DEFAULT_PAD_USAGE_URL);
+    expect(validateUsageUrl('').valid).toBe(true);
+    expect(validateUsageUrl('').normalized).toBe(DEFAULT_PAD_USAGE_URL);
+    expect(validateUsageUrl('https://supabase.com/dashboard/org/auujbhjfmezingdykich').valid).toBe(true);
+    expect(validateUsageUrl('https://example.com/usage').valid).toBe(false);
+  });
+});

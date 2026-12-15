@@ -34,6 +34,7 @@ import { InventoryCleanupModal } from "@/components/inventory/InventoryCleanupMo
 import { Checkbox } from "@/components/ui/checkbox";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { ListChecks } from "lucide-react";
+import { SupabaseEgressSettingsPanel } from "@/components/admin/SupabaseEgressSettingsPanel";
 
 const Settings = () => {
   const { toast } = useToast();
@@ -748,6 +749,9 @@ const Settings = () => {
       <PageHeader title="System Settings" />
 
       <main className="container mx-auto px-4 py-8 max-w-5xl space-y-8">
+
+        {/* Supabase Egress Monitor (Admin Only) */}
+        <SupabaseEgressSettingsPanel />
 
         {/* App Preferences */}
         <Card className="bg-gradient-to-br from-zinc-900 to-zinc-950 border-zinc-800 shadow-xl">
