@@ -1,6 +1,7 @@
 import supabase, { isSupabaseConfigured } from '@/lib/supabase';
 import { getCurrentUser } from '@/lib/auth';
 import {
+  CloudEgressSnapshot,
   DEFAULT_PAD_USAGE_URL,
   EGRESS_ADMIN_EMAIL,
   EGRESS_SCREENSHOT_STORAGE_KEY,
@@ -19,6 +20,7 @@ export interface EgressMonitorRow {
   usage_url: string | null;
   est_used_mb: number;
   updated_at: string | null;
+  snapshot?: CloudEgressSnapshot | null;
 }
 
 export interface EgressScreenshot {
@@ -30,19 +32,36 @@ export interface EgressScreenshot {
 export interface FetchEgressResult {
   row: EgressMonitorRow | null;
   tableMissing: boolean;
+  snapshotColumnMissing?: boolean;
   error?: string;
 }
 
 export interface SaveEgressResult {
   row: EgressMonitorRow | null;
   tableMissing: boolean;
+  snapshotColumnMissing?: boolean;
   error?: string;
 }
 
-const EGRESS_SELECT_COLUMNS =
+export const EGRESS_SELECT_COLUMNS_LEGACY =
   'id, user_id, plan_limit_gb, used_gb, cycle_start, cycle_end, usage_url, est_used_mb, updated_at';
 
+export const EGRESS_SELECT_COLUMNS_WITH_SNAPSHOT =
+  'id, user_id, plan_limit_gb, used_gb, cycle_start, cycle_end, usage_url, est_used_mb, updated_at, snapshot';
+
 export const MISSING_TABLE_MESSAGE = 'Run ADD_EGRESS_MONITOR.sql in Supabase first';
+
+// Remembers in-memory if the optional `snapshot` jsonb column doesn't exist yet
+// so we make at most ONE fallback retry per session and never repeat 400s.
+let snapshotColumnMissing = false;
+
+export function isSnapshotColumnMissing(): boolean {
+  return snapshotColumnMissing;
+}
+
+export function resetSnapshotColumnMissingFlag(): void {
+  snapshotColumnMissing = false;
+}
 
 /**
  * Strict admin check:
@@ -76,8 +95,20 @@ export function isEgressMonitorAdmin(isDemoMode?: boolean): boolean {
   return true;
 }
 
-function isMissingTableError(error: any): boolean {
+export function isMissingColumnError(error: any): boolean {
   if (!error) return false;
+  const code = String(error.code || '').toUpperCase();
+  const msg = String(error.message || error.details || '').toLowerCase();
+  if (code === '42703' || code === 'PGRST204') return true;
+  if (msg.includes('column') && msg.includes('does not exist')) return true;
+  if (msg.includes('snapshot') && (msg.includes('schema cache') || msg.includes('could not find'))) {
+    return true;
+  }
+  return false;
+}
+
+function isMissingTableError(error: any): boolean {
+  if (!error || isMissingColumnError(error)) return false;
   const code = String(error.code || '').toUpperCase();
   const status = Number(error.status || error.statusCode || 0);
   const msg = String(error.message || error.details || '').toLowerCase();
@@ -85,14 +116,14 @@ function isMissingTableError(error: any): boolean {
     code === '42P01' ||
     code === 'PGRST205' ||
     status === 404 ||
-    msg.includes('does not exist') ||
+    msg.includes('relation') && msg.includes('does not exist') ||
     msg.includes('could not find the table') ||
     msg.includes('schema cache')
   );
 }
 
 function normalizeRow(raw: any): EgressMonitorRow {
-  return {
+  const row: EgressMonitorRow = {
     id: raw.id,
     user_id: raw.user_id,
     plan_limit_gb: Number(raw.plan_limit_gb ?? 5),
@@ -103,15 +134,21 @@ function normalizeRow(raw: any): EgressMonitorRow {
     est_used_mb: Number(raw.est_used_mb ?? 0),
     updated_at: raw.updated_at || null,
   };
+  if ('snapshot' in raw) {
+    row.snapshot = raw.snapshot ?? null;
+  }
+  return row;
 }
 
 /**
  * Single-row read for the signed-in admin.
- * Explicit column list only (never select *). Fails silently if table is missing.
+ * Explicit column list only (never select *).
+ * If the optional `snapshot` column doesn't exist yet, retries ONCE with the legacy column list
+ * and remembers that in memory for the rest of the session.
  */
 export async function fetchEgressMonitorRow(isDemoMode?: boolean): Promise<FetchEgressResult> {
   if (!isEgressMonitorAdmin(isDemoMode) || !isSupabaseConfigured()) {
-    return { row: null, tableMissing: false };
+    return { row: null, tableMissing: false, snapshotColumnMissing };
   }
 
   try {
@@ -121,31 +158,64 @@ export async function fetchEgressMonitorRow(isDemoMode?: boolean): Promise<Fetch
       !sessionUser?.id ||
       String(sessionUser.email || '').trim().toLowerCase() !== EGRESS_ADMIN_EMAIL
     ) {
-      return { row: null, tableMissing: false };
+      return { row: null, tableMissing: false, snapshotColumnMissing };
     }
 
-    const { data, error } = await supabase
+    const selectCols = snapshotColumnMissing
+      ? EGRESS_SELECT_COLUMNS_LEGACY
+      : EGRESS_SELECT_COLUMNS_WITH_SNAPSHOT;
+
+    const firstAttempt = await supabase
       .from('egress_monitor')
-      .select(EGRESS_SELECT_COLUMNS)
+      .select(selectCols)
       .eq('user_id', sessionUser.id)
       .maybeSingle();
 
-    if (error) {
+    if (firstAttempt.error && !snapshotColumnMissing && isMissingColumnError(firstAttempt.error)) {
+      snapshotColumnMissing = true;
+      const fallback = await supabase
+        .from('egress_monitor')
+        .select(EGRESS_SELECT_COLUMNS_LEGACY)
+        .eq('user_id', sessionUser.id)
+        .maybeSingle();
+
+      if (fallback.error) {
+        const missingTable = isMissingTableError(fallback.error);
+        return {
+          row: null,
+          tableMissing: missingTable,
+          snapshotColumnMissing: true,
+          error: missingTable ? MISSING_TABLE_MESSAGE : fallback.error.message,
+        };
+      }
+
+      return {
+        row: fallback.data ? normalizeRow(fallback.data) : null,
+        tableMissing: false,
+        snapshotColumnMissing: true,
+      };
+    }
+
+    if (firstAttempt.error) {
+      const missingTable = isMissingTableError(firstAttempt.error);
       return {
         row: null,
-        tableMissing: isMissingTableError(error),
-        error: isMissingTableError(error) ? MISSING_TABLE_MESSAGE : error.message,
+        tableMissing: missingTable,
+        snapshotColumnMissing,
+        error: missingTable ? MISSING_TABLE_MESSAGE : firstAttempt.error.message,
       };
     }
 
     return {
-      row: data ? normalizeRow(data) : null,
+      row: firstAttempt.data ? normalizeRow(firstAttempt.data) : null,
       tableMissing: false,
+      snapshotColumnMissing,
     };
   } catch (err: any) {
     return {
       row: null,
       tableMissing: isMissingTableError(err),
+      snapshotColumnMissing,
       error: err?.message || 'Unable to load egress monitor',
     };
   }
@@ -158,6 +228,12 @@ export interface UpsertEgressInput {
   cycle_end: string | null;
   usage_url: string;
   est_used_mb?: number;
+  /**
+   * - undefined: omit `snapshot` column from upsert (manual save preserves existing cloud snapshot)
+   * - null: explicitly clear `snapshot` to null (Clear All with Supabase reset checked)
+   * - CloudEgressSnapshot: save compact 6-metric snapshot in the same upsert
+   */
+  snapshot?: CloudEgressSnapshot | null;
 }
 
 export async function upsertEgressMonitorRow(
@@ -165,7 +241,7 @@ export async function upsertEgressMonitorRow(
   isDemoMode?: boolean
 ): Promise<SaveEgressResult> {
   if (!isEgressMonitorAdmin(isDemoMode) || !isSupabaseConfigured()) {
-    return { row: null, tableMissing: false, error: 'Admin session required' };
+    return { row: null, tableMissing: false, snapshotColumnMissing, error: 'Admin session required' };
   }
 
   try {
@@ -175,11 +251,11 @@ export async function upsertEgressMonitorRow(
       !sessionUser?.id ||
       String(sessionUser.email || '').trim().toLowerCase() !== EGRESS_ADMIN_EMAIL
     ) {
-      return { row: null, tableMissing: false, error: 'Admin session required' };
+      return { row: null, tableMissing: false, snapshotColumnMissing, error: 'Admin session required' };
     }
 
     const nowIso = new Date().toISOString();
-    const payload = {
+    const basePayload: Record<string, any> = {
       user_id: sessionUser.id,
       plan_limit_gb: Number.isFinite(input.plan_limit_gb) ? input.plan_limit_gb : 5,
       used_gb: Number.isFinite(input.used_gb) ? input.used_gb : 0,
@@ -190,31 +266,72 @@ export async function upsertEgressMonitorRow(
       updated_at: nowIso,
     };
 
-    const { data, error } = await supabase
+    const includeSnapshot = input.snapshot !== undefined && !snapshotColumnMissing;
+    const payload = includeSnapshot
+      ? { ...basePayload, snapshot: input.snapshot }
+      : { ...basePayload };
+
+    const selectCols = snapshotColumnMissing
+      ? EGRESS_SELECT_COLUMNS_LEGACY
+      : EGRESS_SELECT_COLUMNS_WITH_SNAPSHOT;
+
+    const firstAttempt = await supabase
       .from('egress_monitor')
       .upsert(payload, { onConflict: 'user_id' })
-      .select(EGRESS_SELECT_COLUMNS)
+      .select(selectCols)
       .maybeSingle();
 
-    if (error) {
-      const missing = isMissingTableError(error);
+    if (firstAttempt.error && !snapshotColumnMissing && isMissingColumnError(firstAttempt.error)) {
+      snapshotColumnMissing = true;
+      const fallback = await supabase
+        .from('egress_monitor')
+        .upsert(basePayload, { onConflict: 'user_id' })
+        .select(EGRESS_SELECT_COLUMNS_LEGACY)
+        .maybeSingle();
+
+      if (fallback.error) {
+        const missingTable = isMissingTableError(fallback.error);
+        return {
+          row: null,
+          tableMissing: missingTable,
+          snapshotColumnMissing: true,
+          error: missingTable
+            ? MISSING_TABLE_MESSAGE
+            : fallback.error.message || 'Failed to save egress settings',
+        };
+      }
+
+      return {
+        row: fallback.data ? normalizeRow(fallback.data) : normalizeRow(basePayload),
+        tableMissing: false,
+        snapshotColumnMissing: true,
+      };
+    }
+
+    if (firstAttempt.error) {
+      const missingTable = isMissingTableError(firstAttempt.error);
       return {
         row: null,
-        tableMissing: missing,
-        error: missing ? MISSING_TABLE_MESSAGE : error.message || 'Failed to save egress settings',
+        tableMissing: missingTable,
+        snapshotColumnMissing,
+        error: missingTable
+          ? MISSING_TABLE_MESSAGE
+          : firstAttempt.error.message || 'Failed to save egress settings',
       };
     }
 
     return {
-      row: data ? normalizeRow(data) : normalizeRow(payload),
+      row: firstAttempt.data ? normalizeRow(firstAttempt.data) : normalizeRow(payload),
       tableMissing: false,
+      snapshotColumnMissing,
     };
   } catch (err: any) {
-    const missing = isMissingTableError(err);
+    const missingTable = isMissingTableError(err);
     return {
       row: null,
-      tableMissing: missing,
-      error: missing ? MISSING_TABLE_MESSAGE : err?.message || 'Failed to save egress settings',
+      tableMissing: missingTable,
+      snapshotColumnMissing,
+      error: missingTable ? MISSING_TABLE_MESSAGE : err?.message || 'Failed to save egress settings',
     };
   }
 }
@@ -238,6 +355,15 @@ export function saveLocalSnapshot(snapshot: EgressSnapshot, isDemoMode?: boolean
     localStorage.setItem(EGRESS_SNAPSHOT_STORAGE_KEY, JSON.stringify(snapshot));
   } catch {
     // Ignore storage quota errors for small JSON snapshot
+  }
+}
+
+export function deleteLocalSnapshot(isDemoMode?: boolean): void {
+  if (!isEgressMonitorAdmin(isDemoMode)) return;
+  try {
+    localStorage.removeItem(EGRESS_SNAPSHOT_STORAGE_KEY);
+  } catch {
+    // Ignore
   }
 }
 

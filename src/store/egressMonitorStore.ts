@@ -2,18 +2,32 @@ import { useEffect, useState } from 'react';
 import {
   DEFAULT_PAD_USAGE_URL,
   EGRESS_UPDATED_EVENT,
+  EgressSaveSource,
   EgressSnapshot,
+  buildResetEgressPayload,
   createEmptyMetrics,
+  deserializeCloudSnapshot,
+  pickNewestSnapshot,
   resolveUsageUrl,
+  serializeCloudSnapshot,
 } from '@/lib/egressMonitorParser';
+import {
+  EgressHistoryStore,
+  clearEgressHistory,
+  createEmptyHistoryStore,
+  loadEgressHistory,
+  recordEgressSaveToHistory,
+} from '@/lib/egressMonitorHistory';
 import {
   EgressMonitorRow,
   EgressScreenshot,
   SaveEgressResult,
   UpsertEgressInput,
   deleteLocalScreenshot,
+  deleteLocalSnapshot,
   fetchEgressMonitorRow,
   isEgressMonitorAdmin,
+  isSnapshotColumnMissing,
   loadLocalScreenshot,
   loadLocalSnapshot,
   saveLocalScreenshot,
@@ -29,8 +43,11 @@ export interface EgressMonitorState {
   usageUrl: string;
   estUsedMb: number;
   updatedAt: string | null;
+  cloudSnapshot: EgressSnapshot | null;
+  localSnapshot: EgressSnapshot | null;
   snapshot: EgressSnapshot | null;
   screenshot: EgressScreenshot | null;
+  history: EgressHistoryStore;
   tableMissing: boolean;
   loaded: boolean;
   isSaving: boolean;
@@ -44,8 +61,11 @@ const DEFAULT_STATE: EgressMonitorState = {
   usageUrl: DEFAULT_PAD_USAGE_URL,
   estUsedMb: 0,
   updatedAt: null,
+  cloudSnapshot: null,
+  localSnapshot: null,
   snapshot: null,
   screenshot: null,
+  history: createEmptyHistoryStore(),
   tableMissing: false,
   loaded: false,
   isSaving: false,
@@ -79,6 +99,7 @@ function broadcastUpdate() {
           usageUrl: currentState.usageUrl,
           updatedAt: currentState.updatedAt,
           snapshot: currentState.snapshot,
+          history: currentState.history,
         },
       })
     );
@@ -95,6 +116,14 @@ function applyRowToState(row: EgressMonitorRow | null, tableMissing: boolean) {
     });
     return;
   }
+
+  let nextCloudSnapshot = currentState.cloudSnapshot;
+  if ('snapshot' in row) {
+    nextCloudSnapshot = row.snapshot ? deserializeCloudSnapshot(row.snapshot) : null;
+  }
+
+  const nextSnapshot = pickNewestSnapshot(nextCloudSnapshot, currentState.localSnapshot);
+
   setState({
     planLimitGb: Number.isFinite(row.plan_limit_gb) ? row.plan_limit_gb : 5,
     usedGb: Number.isFinite(row.used_gb) ? row.used_gb : 0,
@@ -103,15 +132,21 @@ function applyRowToState(row: EgressMonitorRow | null, tableMissing: boolean) {
     usageUrl: resolveUsageUrl(row.usage_url),
     estUsedMb: Number.isFinite(row.est_used_mb) ? row.est_used_mb : 0,
     updatedAt: row.updated_at || null,
+    cloudSnapshot: nextCloudSnapshot,
+    snapshot: nextSnapshot,
     tableMissing: false,
     loaded: true,
   });
 }
 
+export function getEgressMonitorState(): EgressMonitorState {
+  return currentState;
+}
+
 export function resetEgressMonitorStore() {
   hasFetchedSession = false;
   fetchInFlight = null;
-  currentState = { ...DEFAULT_STATE };
+  currentState = { ...DEFAULT_STATE, history: createEmptyHistoryStore() };
   notifyListeners();
 }
 
@@ -129,52 +164,110 @@ export async function ensureEgressMonitorLoaded(isDemoMode?: boolean): Promise<v
   if (hasFetchedSession) return;
   if (fetchInFlight) return fetchInFlight;
 
-  // Hydrate local-only snapshot & screenshot immediately (zero Supabase egress)
+  // Hydrate local-only snapshot, screenshot, and history immediately (zero Supabase egress)
   const localSnap = loadLocalSnapshot(isDemoMode);
   const localShot = loadLocalScreenshot(isDemoMode);
-  if (localSnap || localShot) {
-    setState({
-      snapshot: localSnap,
-      screenshot: localShot,
-    });
-  }
+  const localHistory = loadEgressHistory();
+  setState({
+    localSnapshot: localSnap,
+    snapshot: pickNewestSnapshot(currentState.cloudSnapshot, localSnap),
+    screenshot: localShot,
+    history: localHistory,
+  });
 
   hasFetchedSession = true;
   fetchInFlight = (async () => {
-    const result = await fetchEgressMonitorRow(isDemoMode);
-    applyRowToState(result.row, result.tableMissing);
-    fetchInFlight = null;
+    try {
+      const result = await fetchEgressMonitorRow(isDemoMode);
+      applyRowToState(result.row, result.tableMissing);
+    } finally {
+      fetchInFlight = null;
+    }
   })();
 
   return fetchInFlight;
 }
 
+export interface SaveEgressOptions {
+  source?: EgressSaveSource;
+  updatedSnapshot?: EgressSnapshot | null;
+}
+
 export async function saveEgressMonitorSettings(
   input: UpsertEgressInput,
   isDemoMode?: boolean,
-  updatedSnapshot?: EgressSnapshot | null
+  updatedSnapshotOrOptions?: EgressSnapshot | null | SaveEgressOptions
 ): Promise<SaveEgressResult> {
   if (!isEgressMonitorAdmin(isDemoMode)) {
     return { row: null, tableMissing: false, error: 'Admin session required' };
   }
 
-  if (updatedSnapshot) {
-    saveLocalSnapshot(updatedSnapshot, isDemoMode);
-    setState({ snapshot: updatedSnapshot });
+  let updatedSnapshot: EgressSnapshot | null = null;
+  let source: EgressSaveSource = 'Manual save';
+
+  if (updatedSnapshotOrOptions && 'metrics' in updatedSnapshotOrOptions) {
+    updatedSnapshot = updatedSnapshotOrOptions;
+    source = 'Pasted text';
+  } else if (updatedSnapshotOrOptions) {
+    const opts = updatedSnapshotOrOptions as SaveEgressOptions;
+    updatedSnapshot = opts.updatedSnapshot ?? null;
+    source = opts.source ?? (updatedSnapshot ? 'Pasted text' : 'Manual save');
   }
 
+  if (updatedSnapshot) {
+    saveLocalSnapshot(updatedSnapshot, isDemoMode);
+    setState({
+      localSnapshot: updatedSnapshot,
+      snapshot: pickNewestSnapshot(currentState.cloudSnapshot, updatedSnapshot),
+    });
+  }
+
+  // Only include `snapshot` in the upsert when a new paste occurred (manual save keeps existing cloud snapshot)
+  const upsertPayload: UpsertEgressInput = {
+    ...input,
+    ...(updatedSnapshot && input.snapshot === undefined
+      ? { snapshot: serializeCloudSnapshot(updatedSnapshot, source) }
+      : {}),
+  };
+
+  let res: SaveEgressResult = { row: null, tableMissing: false, error: 'Failed to save egress settings' };
   setState({ isSaving: true });
-  const res = await upsertEgressMonitorRow(input, isDemoMode);
-  if (res.row) {
-    applyRowToState(res.row, false);
+  try {
+    res = await upsertEgressMonitorRow(upsertPayload, isDemoMode);
+  } catch (err: any) {
+    res = {
+      row: null,
+      tableMissing: false,
+      error: err?.message || 'Failed to save egress settings',
+    };
+  } finally {
     setState({ isSaving: false });
+  }
+
+  const saveSucceeded = Boolean(res.row && !res.error);
+
+  // Record to local Recent Updates history via the exported gated helper (failed saves record nothing)
+  const { recorded, history } = recordEgressSaveToHistory({
+    ok: saveSucceeded,
+    source,
+    usedGb: res.row ? res.row.used_gb : input.used_gb,
+    planLimitGb: res.row ? res.row.plan_limit_gb : input.plan_limit_gb,
+    cycleStart: res.row ? res.row.cycle_start : input.cycle_start,
+    cycleEnd: res.row ? res.row.cycle_end : input.cycle_end,
+    timestamp: res.row?.updated_at || new Date().toISOString(),
+    snapshot: updatedSnapshot,
+  });
+
+  if (saveSucceeded && res.row) {
+    applyRowToState(res.row, false);
+    if (recorded) {
+      setState({ history });
+    }
     broadcastUpdate();
   } else {
     setState({
-      isSaving: false,
       tableMissing: res.tableMissing || currentState.tableMissing,
     });
-    // Still broadcast snapshot updates if any
     if (updatedSnapshot) {
       broadcastUpdate();
     }
@@ -201,6 +294,97 @@ export function updateEgressMonitorScreenshot(
   return saved;
 }
 
+export function clearEgressMonitorHistory(isDemoMode?: boolean): void {
+  if (!isEgressMonitorAdmin(isDemoMode)) return;
+  const empty = clearEgressHistory();
+  setState({ history: empty });
+  broadcastUpdate();
+}
+
+export interface ClearAllResult {
+  ok: boolean;
+  supabaseReset: boolean;
+  error?: string;
+}
+
+export async function clearAllEgressMonitorData(
+  options: { resetSupabase: boolean },
+  isDemoMode?: boolean
+): Promise<ClearAllResult> {
+  if (!isEgressMonitorAdmin(isDemoMode)) {
+    return { ok: false, supabaseReset: false, error: 'Admin session required' };
+  }
+
+  // Always clear browser-local snapshot, screenshot, and history
+  deleteLocalSnapshot(isDemoMode);
+  deleteLocalScreenshot(isDemoMode);
+  const emptyHistory = clearEgressHistory();
+
+  if (!options.resetSupabase) {
+    setState({
+      localSnapshot: null,
+      screenshot: null,
+      history: emptyHistory,
+      snapshot: currentState.cloudSnapshot,
+    });
+    broadcastUpdate();
+    return { ok: true, supabaseReset: false };
+  }
+
+  const resetPayload = buildResetEgressPayload({
+    planLimitGb: currentState.planLimitGb,
+    cycleStart: currentState.cycleStart || null,
+    cycleEnd: currentState.cycleEnd || null,
+    usageUrl: currentState.usageUrl || DEFAULT_PAD_USAGE_URL,
+    omitSnapshot: isSnapshotColumnMissing(),
+  });
+
+  let res: SaveEgressResult = { row: null, tableMissing: false, error: 'Failed to reset Supabase data' };
+  setState({ isSaving: true });
+  try {
+    res = await upsertEgressMonitorRow(resetPayload, isDemoMode);
+  } catch (err: any) {
+    res = {
+      row: null,
+      tableMissing: false,
+      error: err?.message || 'Failed to reset Supabase data',
+    };
+  } finally {
+    setState({ isSaving: false });
+  }
+
+  if (res.row && !res.error) {
+    setState({
+      usedGb: 0,
+      estUsedMb: 0,
+      updatedAt: res.row.updated_at || new Date().toISOString(),
+      cloudSnapshot: null,
+      localSnapshot: null,
+      snapshot: null,
+      screenshot: null,
+      history: emptyHistory,
+      tableMissing: false,
+    });
+    broadcastUpdate();
+    return { ok: true, supabaseReset: true };
+  }
+
+  // Local data was still cleared even if cloud reset failed
+  setState({
+    localSnapshot: null,
+    screenshot: null,
+    history: emptyHistory,
+    snapshot: currentState.cloudSnapshot,
+    tableMissing: res.tableMissing || currentState.tableMissing,
+  });
+  broadcastUpdate();
+  return {
+    ok: false,
+    supabaseReset: false,
+    error: res.error || 'Failed to reset saved numbers in Supabase',
+  };
+}
+
 export function getDisplayMetrics(state: EgressMonitorState) {
   const base = createEmptyMetrics();
   if (state.snapshot?.metrics) {
@@ -217,9 +401,11 @@ export function useEgressMonitor(isDemoMode?: boolean): {
   state: EgressMonitorState;
   saveSettings: (
     input: UpsertEgressInput,
-    updatedSnapshot?: EgressSnapshot | null
+    updatedSnapshotOrOptions?: EgressSnapshot | null | SaveEgressOptions
   ) => Promise<SaveEgressResult>;
   setScreenshot: (shot: EgressScreenshot | null) => { ok: boolean; error?: string };
+  clearHistory: () => void;
+  clearAllData: (options: { resetSupabase: boolean }) => Promise<ClearAllResult>;
 } {
   const isAdmin = isEgressMonitorAdmin(isDemoMode);
   const [state, setLocalState] = useState<EgressMonitorState>(() => currentState);
@@ -246,8 +432,10 @@ export function useEgressMonitor(isDemoMode?: boolean): {
   return {
     isAdmin,
     state,
-    saveSettings: (input, updatedSnapshot) =>
-      saveEgressMonitorSettings(input, isDemoMode, updatedSnapshot),
+    saveSettings: (input, updatedSnapshotOrOptions) =>
+      saveEgressMonitorSettings(input, isDemoMode, updatedSnapshotOrOptions),
     setScreenshot: (shot) => updateEgressMonitorScreenshot(shot, isDemoMode),
+    clearHistory: () => clearEgressMonitorHistory(isDemoMode),
+    clearAllData: (options) => clearAllEgressMonitorData(options, isDemoMode),
   };
 }

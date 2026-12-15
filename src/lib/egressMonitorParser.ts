@@ -18,6 +18,20 @@ export type EgressMetricKey =
 
 export type EgressMetricUnit = 'GB' | 'MB' | 'count';
 export type ThresholdLevel = 'green' | 'yellow' | 'orange' | 'red';
+export type EgressSaveSource = 'Pasted text' | 'Manual save';
+
+export interface CompactMetricItem {
+  key: EgressMetricKey;
+  used: number;
+  limit: number;
+  unit: EgressMetricUnit;
+}
+
+export interface CloudEgressSnapshot {
+  savedAt: string;
+  source: EgressSaveSource;
+  metrics: CompactMetricItem[];
+}
 
 export interface ParsedMetric {
   key: EgressMetricKey;
@@ -724,4 +738,150 @@ export function parseSupabaseFreePlanUsage(rawText: string): ParseUsageResult {
     cycleEnd,
     cycleDateError,
   };
+}
+
+/**
+ * Pure helper controlling whether "Parse & Auto-Fill" is enabled.
+ */
+export function canParseEgressText(text: string, busy: boolean): boolean {
+  if (busy) return false;
+  if (typeof text !== 'string') return false;
+  return text.trim().length > 0;
+}
+
+const IMAGE_EXTENSIONS = /\.(png|jpe?g|webp|gif|bmp|heic|heif|avif|svg)$/i;
+
+export function isLikelyImageFile(file: { type?: string; name?: string } | null | undefined): boolean {
+  if (!file) return false;
+  if (file.type && file.type.toLowerCase().startsWith('image/')) return true;
+  if (!file.type && file.name && IMAGE_EXTENSIONS.test(file.name.trim())) return true;
+  return false;
+}
+
+/**
+ * Serializes an EgressSnapshot into the compact JSON shape stored in egress_monitor.snapshot.
+ */
+export function serializeCloudSnapshot(
+  snapshot: EgressSnapshot,
+  source: EgressSaveSource = 'Pasted text'
+): CloudEgressSnapshot {
+  return {
+    savedAt: snapshot.importedAt,
+    source,
+    metrics: METRIC_ORDER.map((key) => {
+      const m = snapshot.metrics[key];
+      const def = METRIC_DEFINITIONS.find((d) => d.key === key)!;
+      return {
+        key,
+        used: Number.isFinite(m?.used) ? m.used : 0,
+        limit: Number.isFinite(m?.limit) ? m.limit : def.defaultLimit,
+        unit: m?.unit || def.defaultUnit,
+      };
+    }),
+  };
+}
+
+/**
+ * Rehydrates an EgressSnapshot from the compact JSON stored in egress_monitor.snapshot.
+ */
+export function deserializeCloudSnapshot(raw: unknown): EgressSnapshot | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, any>;
+  if (typeof obj.savedAt !== 'string' || !Array.isArray(obj.metrics)) return null;
+
+  const base = createEmptyMetrics();
+  let foundCount = 0;
+
+  for (const item of obj.metrics) {
+    if (!item || typeof item !== 'object') continue;
+    const key = item.key as EgressMetricKey;
+    const def = METRIC_DEFINITIONS.find((d) => d.key === key);
+    if (!def) continue;
+
+    const used = Number(item.used);
+    const limit = Number(item.limit);
+    const unit: EgressMetricUnit =
+      item.unit === 'GB' || item.unit === 'MB' || item.unit === 'count'
+        ? item.unit
+        : def.defaultUnit;
+
+    const safeUsed = Number.isFinite(used) && used >= 0 ? used : 0;
+    const safeLimit = Number.isFinite(limit) && limit >= 0 ? limit : def.defaultLimit;
+
+    base[key] = {
+      key,
+      label: def.label,
+      used: safeUsed,
+      limit: safeLimit,
+      unit,
+      percent: calculatePercent(safeUsed, safeLimit),
+    };
+    foundCount++;
+  }
+
+  if (foundCount === 0) return null;
+
+  return {
+    metrics: base,
+    importedAt: obj.savedAt,
+    foundCount,
+    missingLabels: [],
+  };
+}
+
+/**
+ * Picks the newest snapshot between Supabase cloud snapshot and local browser snapshot by savedAt/importedAt.
+ */
+export function pickNewestSnapshot(
+  cloudSnapshot: EgressSnapshot | null,
+  localSnapshot: EgressSnapshot | null
+): EgressSnapshot | null {
+  if (!cloudSnapshot && !localSnapshot) return null;
+  if (!cloudSnapshot) return localSnapshot;
+  if (!localSnapshot) return cloudSnapshot;
+
+  const cloudTs = Date.parse(cloudSnapshot.importedAt);
+  const localTs = Date.parse(localSnapshot.importedAt);
+
+  if (Number.isNaN(cloudTs) && Number.isNaN(localTs)) return localSnapshot;
+  if (Number.isNaN(cloudTs)) return localSnapshot;
+  if (Number.isNaN(localTs)) return cloudSnapshot;
+
+  return cloudTs >= localTs ? cloudSnapshot : localSnapshot;
+}
+
+export interface ResetEgressPayload {
+  plan_limit_gb: number;
+  used_gb: number;
+  est_used_mb: number;
+  cycle_start: string | null;
+  cycle_end: string | null;
+  usage_url: string;
+  snapshot?: null;
+}
+
+/**
+ * Builds the single-upsert reset payload for Clear All (when Supabase reset is checked),
+ * preserving plan_limit_gb, cycle_start, cycle_end, and usage_url.
+ */
+export function buildResetEgressPayload(params: {
+  planLimitGb: number;
+  cycleStart: string | null;
+  cycleEnd: string | null;
+  usageUrl: string | null;
+  omitSnapshot?: boolean;
+}): ResetEgressPayload {
+  const payload: ResetEgressPayload = {
+    plan_limit_gb:
+      Number.isFinite(params.planLimitGb) && params.planLimitGb > 0 ? params.planLimitGb : 5,
+    used_gb: 0,
+    est_used_mb: 0,
+    cycle_start: params.cycleStart || null,
+    cycle_end: params.cycleEnd || null,
+    usage_url: resolveUsageUrl(params.usageUrl),
+  };
+  if (!params.omitSnapshot) {
+    payload.snapshot = null;
+  }
+  return payload;
 }
